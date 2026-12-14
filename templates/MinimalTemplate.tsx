@@ -1,5 +1,84 @@
 import React, { useEffect, useState } from 'react'
 import Head from 'next/head'
+import { renderSeoMarkup } from './seoMarkup'
+
+/**
+ * Внутрішні посилання в контенті (поле content з Постмаксу) → просте <a href="/шлях/">текст</a>.
+ * Внутрішнє = відносний шлях ("/games/", "#anchor") або повний URL на домен сайту
+ * ("https://site.com/games/" → "/games/"). Прибираються target, rel, class та інші атрибути.
+ * Посилання на інші сайти лишаються без змін.
+ */
+function cleanInternalLinks(html: string, siteUrl?: string): string {
+  if (!html || !/<a\b/i.test(html)) return html
+  const host = String(siteUrl || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/[/?#].*$/, '')
+    .toLowerCase()
+
+  return html.replace(/<a\b([^>]*)>/gi, (tag, attrs: string) => {
+    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i)
+    if (!hrefMatch) return tag
+    const href = (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '').trim()
+
+    let path: string | null = null
+    if (/^\/(?!\/)/.test(href) || href.startsWith('#')) {
+      path = href
+    } else if (host) {
+      const abs = href.match(/^(?:https?:)?\/\/([^/?#]+)(.*)$/i)
+      const linkHost = abs ? abs[1].toLowerCase().replace(/^www\./, '').replace(/:\d+$/, '') : ''
+      if (abs && linkHost === host) path = abs[2] || '/'
+    }
+    if (path === null) return tag // посилання на інший сайт — без змін
+    if (!path.startsWith('/') && !path.startsWith('#')) path = `/${path}`
+    return `<a href="${path.replace(/"/g, '&quot;')}">`
+  })
+}
+
+/**
+ * Ділить HTML-контент (поле content з Постмаксу) на <section> по H2:
+ * кожен H2 верхнього рівня + усе до наступного H2 → <section>. Контент до першого H2 лишається як є.
+ * H2, вкладені в інші блоки, не чіпаються. <section> без стилів — візуально нічого не змінюється.
+ */
+const H2_SECTION_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+])
+
+function wrapH2Sections(html: string): string {
+  if (!html || !/<h2[\s>]/i.test(html)) return html
+
+  // Позиції H2, що стоять на верхньому рівні контенту (глибина вкладеності 0)
+  const splitPoints: number[] = []
+  const tagRegex = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w:-]*)\b[^>]*?(\/?)>/g
+  let depth = 0
+  let match: RegExpExecArray | null
+
+  while ((match = tagRegex.exec(html)) !== null) {
+    if (match[0].startsWith('<!--')) continue
+    const isClosing = match[1] === '/'
+    const tag = match[2].toLowerCase()
+    const selfClosing = match[3] === '/' || H2_SECTION_VOID_TAGS.has(tag)
+
+    if (isClosing) {
+      depth = Math.max(0, depth - 1)
+    } else {
+      if (tag === 'h2' && depth === 0) splitPoints.push(match.index)
+      if (!selfClosing) depth += 1
+    }
+  }
+
+  if (splitPoints.length === 0) return html
+
+  let result = html.slice(0, splitPoints[0])
+  splitPoints.forEach((start, i) => {
+    const end = i + 1 < splitPoints.length ? splitPoints[i + 1] : html.length
+    result += `<section>${html.slice(start, end)}</section>`
+  })
+  return result
+}
+
 
 interface MediaFile {
   id?: number
@@ -48,6 +127,7 @@ interface PageData {
   heroImage?: string | MediaFile | MediaFile[] | null
   hero_image?: string | MediaFile | MediaFile[] | null
   cta_text?: string
+  ctaText?: string
   cta_link?: string
   login_text?: string
   register_text?: string
@@ -136,7 +216,7 @@ const styles = `
 
   .container { max-width: 1200px; margin: 0 auto; padding: 0 1rem; }
 
-  header {
+  .site-header {
     position: sticky; top: 0; z-index: 50;
     background: var(--secondary); backdrop-filter: blur(12px);
   }
@@ -212,12 +292,12 @@ const styles = `
     justify-content: center; max-width: 40rem;
   }
   .hero-badge {
-    display: inline-block; background: color-mix(in srgb, var(--primary) 40%, transparent);
-    color: var(--muted-foreground); padding: 0.25rem 1rem; border-radius: 9999px;
+    display: inline-block; background: rgba(0, 0, 0, 0.8);
+    color: var(--primary); padding: 0.25rem 1rem; border-radius: 9999px;
     font-size: 0.875rem; font-weight: 600; margin-bottom: 1rem; width: fit-content;
   }
   .hero-background {
-    background: #00000070; padding: 1.5rem; border-radius: 1rem; margin-bottom: 1rem;
+    background: rgba(0, 0, 0, 0.75); padding: 1.5rem; border-radius: 1rem; margin-bottom: 1rem;
   }
   .hero-title {
     font-size: 3.5rem; font-weight: 700; color: var(--primary);
@@ -227,31 +307,58 @@ const styles = `
   .hero-description { color: var(--muted-foreground); margin-bottom: 2rem; }
 
   .content-section { padding: 2rem 0; background: var(--background); }
+
+  .faq-section { padding: 0 0 4rem 0; background: var(--background); }
+  .faq-section .content-wrapper { line-height: unset; }
+  .faq-title { line-height: 1.25; font-size: 2rem; font-weight: 700; color: var(--primary); text-align: center; }
+  .faq-list { display: flex; flex-direction: column; gap: 1.5rem; }
+  .faq-item {
+    background: var(--card); border-radius: 1.75rem; padding: 1rem; cursor: pointer;
+    box-shadow: 0 0 5px var(--primary); transition: all 0.3s ease;
+  }
+  .faq-question {
+    font-size: 1.125rem; font-weight: 700; color: var(--primary);
+    display: flex; justify-content: space-between; align-items: center;
+    cursor: pointer; transition: background 0.3s ease;
+  }
+  .faq-question:hover { background-color: var(--secondary); }
+  .faq-answer {
+    padding: 0; color: var(--muted-foreground); line-height: 1.6;
+    height: 0; overflow: hidden; opacity: 0;
+    transition: height 0.3s ease-out, opacity 0.3s ease-out; max-height: 1000px;
+  }
+  .faq-answer.open { height: auto; opacity: 1; }
+  .faq-toggle-icon { display: flex; margin-left: 1rem; transition: transform 0.3s ease; }
+  .faq-toggle-icon svg { transition: transform 0.3s ease; }
+  .faq-toggle-icon.open { transform: rotate(180deg); }
   .content-wrapper {
-    max-width: 56rem; margin: 0 auto; color: var(--foreground);
-    line-height: 1.8; font-size: 1.125rem;
+    max-width: none; margin: 0 auto; padding: 0 2rem; color: var(--foreground);
+    line-height: 1.5; font-size: 1rem;
   }
   .content-wrapper h1, .content-wrapper h2, .content-wrapper h3, .content-wrapper h4 {
-    color: var(--primary); margin: 2rem 0 1rem; font-weight: 700; text-align: center;
+    line-height: 1.25;
+    color: var(--primary); margin: 1.5rem 0 0.75rem; font-weight: 700; text-align: center;
   }
   .content-wrapper h1 { font-size: 2.5rem; }
   .content-wrapper h2 { font-size: 2rem; }
   .content-wrapper h3 { font-size: 1.5rem; }
   .content-wrapper p {
-    margin-bottom: 1.5rem; color: var(--muted-foreground);
-    line-height: 1.75rem; font-size: 1.125rem; font-weight: 200;
+    margin-bottom: 1rem; color: var(--muted-foreground);
+    line-height: 1.5; font-size: 1rem; font-weight: 200;
   }
   .content-wrapper a { color: var(--button-bg); text-decoration: underline; }
   .content-wrapper a:hover { opacity: 0.8; }
+  /* Внутрішня перелінковка — кольором заголовків */
+  .content-wrapper a[href^="/"], .content-wrapper a[href^="#"] { color: var(--primary); }
   .content-wrapper img {
     display: block; max-width: 100%; height: auto; object-fit: contain; border-radius: 0.5rem;
   }
   .content-wrapper ul, .content-wrapper ol {
-    margin: 1.5rem 0; padding-left: 2rem; color: var(--muted-foreground);
+    margin: 1rem 0; padding-left: 1.25rem; color: var(--muted-foreground);
   }
-  .content-wrapper li { margin-bottom: 0.5rem; }
+  .content-wrapper li { margin-bottom: 0.25rem; }
   .content-wrapper table {
-    width: 100%; border-collapse: separate; border-spacing: 0; margin: 1.5rem 0;
+    width: 100%; border-collapse: separate; border-spacing: 0; margin: 1rem 0;
     background: var(--background); border-radius: 10px; overflow: hidden;
   }
   .content-wrapper thead th {
@@ -273,7 +380,7 @@ const styles = `
     margin: 1.5rem 0; font-style: italic; color: var(--muted-foreground);
   }
 
-  footer {
+  .site-footer {
     background: var(--secondary); border-top: 1px solid var(--border); padding: 2rem 0 7rem 0;
   }
   .footer-content { display: flex; flex-direction: column; gap: 1.5rem; }
@@ -341,13 +448,22 @@ const styles = `
   }
   .btn-close:hover { color: var(--foreground); }
 
+  /* Mobile: side paddings halved */
+  @media (max-width: 768px) {
+    .container { padding: 0 0.5rem; }
+    .slots-grid, .bonuses-grid, .content-wrapper { padding: 0 1rem; }
+    .hero-background { padding: 1.5rem 0.75rem; }
+    .slider-btn-left { left: -0.5rem; }
+    .slider-btn-right { right: -0.5rem; }
+  }
+
   @media (max-width: 768px) {
     html, body { overflow-x: hidden; }
-    header {
+    .site-header {
       position: fixed; top: 0; left: 0; right: 0;
       backdrop-filter: none; z-index: 6000;
     }
-    header + * { margin-top: 150px; }
+    .site-header + * { margin-top: 150px; }
     .header-content {
       position: relative; flex-direction: column; justify-content: center;
       gap: 0.75rem; padding: 1rem 3.25rem 1rem;
@@ -384,7 +500,7 @@ const styles = `
       background: transparent; border: 0; border-radius: 0; box-shadow: none;
       opacity: 1; visibility: visible; transform: none;
     }
-    .hero-section { padding: 2rem; }
+    .hero-section { padding: 2rem 1rem; }
     .hero-title { font-size: 2.5rem; }
     .popup-content { padding: 1rem 0; }
     .popup-content .logo-image { height: 30px; }
@@ -405,6 +521,7 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
   const [showPopup, setShowPopup] = useState(false)
   const [isPopupDismissed, setIsPopupDismissed] = useState(false)
+  const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(null)
 
   const getMediaUrl = (media?: MediaFile | MediaFile[] | string | null) => {
     if (!media) return ''
@@ -495,7 +612,8 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
 
       if (tagName === 'link') {
         const linkRel = typeof attrs.rel === 'string' ? attrs.rel.toLowerCase() : ''
-        const linkKey = linkRel === 'canonical' ? 'link:canonical' : `link:${linkRel}:${attrs.href || key}`
+        const linkHreflang = typeof attrs.hrefLang === 'string' ? attrs.hrefLang : typeof attrs.hreflang === 'string' ? attrs.hreflang : ''
+        const linkKey = linkRel === 'canonical' ? 'link:canonical' : `link:${linkRel}:${linkHreflang.toLowerCase()}:${attrs.href || key}`
         if (seenHeadTags.has(linkKey)) continue
         seenHeadTags.add(linkKey)
         tags.push(<link key={linkKey} {...attrs} />)
@@ -533,7 +651,8 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
   const heroSubtitle = page.heroSubtitle || page.hero_subtitle || site.heroSubtitle || site.hero_subtitle || ''
   const pageHeroBadge = Object.prototype.hasOwnProperty.call(page, 'heroBadge') ? page.heroBadge : page.hero_badge
   const heroBadge = typeof pageHeroBadge === 'string' ? pageHeroBadge.trim() : ''
-  const ctaText = page.cta_text || site.cta_text || ''
+  const pageCtaText = [page.ctaText, page.cta_text].find((value) => typeof value === 'string' && value.trim())
+  const ctaText = pageCtaText || site.ctaText || site.cta_text || ''
   const redirectLink = page.cta_link || page.redirect_link || site.redirect_link || '/'
   const loginText = page.login_text || site.login_text
   const registerText = page.register_text || site.register_text
@@ -552,6 +671,12 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
     window.addEventListener('scroll', handleScroll)
     return () => window.removeEventListener('scroll', handleScroll)
   }, [isPopupDismissed])
+
+  const faqTitle = page.faqTitle || page.faq_title || site.faqTitle || site.faq_title
+  const pageFaqs = Array.isArray(page.faq) ? page.faq : Array.isArray(page.FAQ) ? page.FAQ : []
+  const siteFaqs = Array.isArray(site.faq) ? site.faq : Array.isArray(site.FAQ) ? site.FAQ : []
+  const faqs: { id?: number; question: string; answer: string }[] = pageFaqs.length > 0 ? pageFaqs : siteFaqs
+
 
   const replaceVariables = (content: string): string => {
     if (!content) return content
@@ -574,7 +699,7 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
   const pagePopupText = [page.popupText, page.popup_text].find((value) => typeof value === 'string' && value.trim())
   const sitePopupText = [site.popupText, site.popup_text].find((value) => typeof value === 'string' && value.trim())
   const popupText = pagePopupText || sitePopupText || page.tagline || site.tagline || ''
-  const popupButtonText = page.get_bonus_btn_text || site.get_bonus_btn_text || ctaText
+  const popupButtonText = pageCtaText || page.get_bonus_btn_text || site.get_bonus_btn_text || ctaText
   const footerImagesSource = Array.isArray(page.footer_images) && page.footer_images.length > 0
     ? page.footer_images
     : Array.isArray(page.footerImages) && page.footerImages.length > 0
@@ -613,18 +738,35 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
   return (
     <>
       <Head>
+        <meta charSet="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>{pageSeoTitle || page.title || site.site_name || site.name}</title>
         {metaDescription && <meta name="description" content={metaDescription} />}
         <meta name="robots" content={site.allow_indexing ? 'index,follow' : 'noindex,nofollow'} />
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
         {htmlHeadContent && renderHeadTags(htmlHeadContent)}
+        {renderSeoMarkup({
+          data,
+          isHomepage: Boolean(page.isHomepage),
+          slug: page.slug,
+          title: pageSeoTitle || page.title || site.site_name || site.name,
+          description: metaDescription,
+          h1: heroTitle,
+          logoSize: site.logo_size,
+          pageName: page.title,
+          lang: page.lang || data.language_code,
+          image: page.heroImage || page.hero_image || data.main_background_img,
+          createdAt: page.createdAt,
+          updatedAt: page.updatedAt,
+          htmlHead: htmlHeadContent,
+          faqs,
+          faqSchema: Boolean(site.faq_schema),
+        })}
       </Head>
       <style dangerouslySetInnerHTML={{ __html: dynamicStyles }} />
       <style dangerouslySetInnerHTML={{ __html: styles }} />
 
       <div>
-        <header>
+        <header className="site-header">
           <div className="container">
             <div className="header-content">
               <div className="logo">
@@ -697,6 +839,7 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
           </div>
         </header>
 
+        <main>
         <section
           className="hero-section"
           style={{
@@ -733,12 +876,42 @@ export default function MinimalTemplate({ page, site }: { page: PageData; site: 
         {processedContent && (
           <section className="content-section">
             <div className="container">
-              <div className="content-wrapper" dangerouslySetInnerHTML={{ __html: processedContent }} />
+              <div className="content-wrapper" dangerouslySetInnerHTML={{ __html: wrapH2Sections(cleanInternalLinks(processedContent, data.url || data.name)) }} />
             </div>
           </section>
         )}
 
-        <footer>
+        {faqs.length > 0 && (
+          <section id="faq" className="faq-section">
+            <div className="container">
+              <div className="content-wrapper">
+                {faqTitle && <h2 className="faq-title">{faqTitle}</h2>}
+                <div className="faq-list">
+                  {faqs.map((item, index) => {
+                    const isOpen = openFaqIndex === index
+                    return (
+                      <div key={item.id || index} className="faq-item">
+                        <div className="faq-question" onClick={() => setOpenFaqIndex(isOpen ? null : index)}>
+                          {item.question}
+                          <span className={`faq-toggle-icon ${isOpen ? 'open' : ''}`}>
+                            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="m6 9 6 6 6-6"></path>
+                            </svg>
+                          </span>
+                        </div>
+                        <div className={`faq-answer ${isOpen ? 'open' : ''}`}>{item.answer}</div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        </main>
+
+        <footer className="site-footer">
           <div className="container">
             <div className="footer-content">
               <div className="footer-top">
